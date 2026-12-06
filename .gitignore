@@ -25,3 +25,6 @@ dist-ssr
 
 # Credenciais e segredos
 backend/.env
+
+# Banco local (nunca enviar ao GitHub)
+backend/tech_store.db

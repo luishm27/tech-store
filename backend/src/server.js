@@ -18,7 +18,7 @@ const empresasRoutes = require('./routes/empresas');
 const orcamentosRoutes = require('./routes/orcamentos');
 
 const app = express();
-const PORT = 3001;
+const PORT = process.env.PORT || 3001;
 
 // Configurações gerais
 app.use(cors());

@@ -4,7 +4,7 @@ import './App.css'
 import Admin from './Admin'
 import Login from './Login'
 
-const API = 'http://localhost:3001'
+const API = import.meta.env.VITE_API_URL || 'http://localhost:3001'
 
 const dadosClienteIniciais = {
   cliente: '',

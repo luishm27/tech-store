@@ -189,6 +189,30 @@ async function inicializarBanco() {
     );
   }
 
+  // Produtos de demonstração (só entram se a tabela estiver vazia).
+  // No Render gratuito o disco é apagado a cada reinício, então o banco
+  // volta vazio; este bloco garante que a loja sempre abra com produtos.
+  const totalProdutos = db.exec('SELECT COUNT(*) FROM produtos')[0].values[0][0];
+
+  if (totalProdutos === 0) {
+    const demonstracao = [
+      ['Notebook Gamer 15.6"', 'Ryzen 7, 16 GB de RAM e SSD de 512 GB', 'Acer', 'Nitro 5', 'Computadores', 'NB-001', 4200, 5499.9, 8],
+      ['Smartphone 128 GB', 'Tela AMOLED de 6,5" e câmera tripla', 'Samsung', 'Galaxy A55', 'Smartphones', 'SM-001', 1500, 1999.9, 15],
+      ['Fone Bluetooth', 'Cancelamento de ruído e 30 h de bateria', 'JBL', 'Tune 770NC', 'Áudio', 'AU-001', 250, 399.9, 20],
+      ['Mouse Sem Fio', 'Sensor óptico de 4000 DPI', 'Logitech', 'M280', 'Periféricos', 'PE-001', 60, 99.9, 30]
+    ];
+
+    for (const [nome, descricao, marca, modelo, categoria, sku, compra, venda, estoque] of demonstracao) {
+      db.run(
+        `INSERT INTO produtos
+           (nome, descricao, marca, modelo, categoria_id, sku,
+            preco_compra, preco_venda, estoque_atual, estoque_minimo)
+         VALUES (?, ?, ?, ?, (SELECT id FROM categorias WHERE nome = ?), ?, ?, ?, ?, 2)`,
+        [nome, descricao, marca, modelo, categoria, sku, compra, venda, estoque]
+      );
+    }
+  }
+
   salvarBanco();
 
   console.log('Banco de dados Tech Store inicializado!');
