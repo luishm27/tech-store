@@ -1,0 +1,637 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Tech Store no AWS - camada WEB em alta disponibilidade (Multi-AZ) com
+  Application Load Balancer + Auto Scaling (Nginx), instancia da API (Node.js)
+  e monitoramento no CloudWatch (dashboard + alarmes). Feito para o AWS Academy
+  Learner Lab (usa o LabInstanceProfile, nao cria recursos de IAM).
+
+# =============================================================================
+# PARAMETROS
+# =============================================================================
+Parameters:
+  RepoUrl:
+    Type: String
+    Default: https://github.com/luishm27/tech-store.git
+    Description: Repositorio publico do projeto no GitHub.
+  RepoBranch:
+    Type: String
+    Default: main
+    Description: Branch que sera publicada.
+  AdminUser:
+    Type: String
+    Default: admin
+    AllowedPattern: '^[A-Za-z0-9_.-]{3,30}$'
+    ConstraintDescription: Use 3 a 30 caracteres (letras, numeros, _ . -).
+    Description: Usuario do painel administrativo da loja.
+  AdminPassword:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '^[A-Za-z0-9_.-]{8,40}$'
+    ConstraintDescription: Use 8 a 40 caracteres (letras, numeros, _ . -), sem espacos nem outros simbolos.
+    Description: Senha do painel administrativo (minimo 8 caracteres).
+  WebInstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.small, t3.medium]
+    Description: Tipo das instancias da camada web (o build do frontend roda nelas).
+  ApiInstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+    Description: Tipo da instancia da API.
+  WebMinSize:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 4
+    Description: Minimo de instancias web (2 garante uma em cada zona de disponibilidade).
+  WebMaxSize:
+    Type: Number
+    Default: 4
+    MinValue: 2
+    MaxValue: 6
+    Description: Maximo de instancias web no Auto Scaling.
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Perfil de instancia ja existente no Learner Lab.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI mais recente do Amazon Linux 2023.
+
+# =============================================================================
+# RECURSOS
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Rede: VPC com 2 subnets publicas em zonas de disponibilidade diferentes
+  # (sem NAT Gateway, para nao gastar o credito do laboratorio)
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-publica-a'
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-publica-b'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rotas-publicas'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # ---------------------------------------------------------------------------
+  # Security Groups: internet -> ALB (80) -> web (80) -> API (3001)
+  # ---------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load Balancer - HTTP da internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-sg-alb'
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Instancias web - HTTP somente vindo do Load Balancer
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-sg-web'
+
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API - porta 3001 somente vinda das instancias web
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3001
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-sg-api'
+
+  # ---------------------------------------------------------------------------
+  # Camada API: 1 instancia com Node.js + banco SQLite (arquivo)
+  # ---------------------------------------------------------------------------
+  ApiInstance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - PublicRoute
+      - PublicSubnetARouteAssociation
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref ApiInstanceType
+      IamInstanceProfile: !Ref InstanceProfileName
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref PublicSubnetA
+          GroupSet:
+            - !Ref ApiSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-api'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee /var/log/techstore-user-data.log) 2>&1
+
+          dnf install -y git openssl
+          curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
+          dnf install -y nodejs
+
+          git clone --branch ${RepoBranch} --depth 1 ${RepoUrl} /opt/tech-store
+          cd /opt/tech-store/backend
+          npm ci --omit=dev || npm install --omit=dev
+
+          JWT=$(openssl rand -hex 32)
+          cat > .env <<'EOF'
+          ADMIN_USER=${AdminUser}
+          ADMIN_PASSWORD=${AdminPassword}
+          PORT=3001
+          EOF
+          echo "JWT_SECRET=$JWT" >> .env
+          chmod 600 .env
+          chown -R ec2-user:ec2-user /opt/tech-store
+
+          cat > /etc/systemd/system/techstore-api.service <<'EOF'
+          [Unit]
+          Description=Tech Store API
+          After=network.target
+
+          [Service]
+          User=ec2-user
+          WorkingDirectory=/opt/tech-store/backend
+          ExecStart=/usr/bin/node src/server.js
+          Restart=always
+          RestartSec=3
+          Environment=NODE_ENV=production
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          systemctl daemon-reload
+          systemctl enable --now techstore-api
+
+  # ---------------------------------------------------------------------------
+  # Camada WEB: Launch Template + Auto Scaling Group em 2 zonas (Multi-AZ)
+  # Cada instancia roda Nginx: serve o frontend e repassa /api para a API.
+  # ---------------------------------------------------------------------------
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref WebInstanceType
+        IamInstanceProfile:
+          Name: !Ref InstanceProfileName
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            Groups:
+              - !Ref WebSecurityGroup
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-web'
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            exec > >(tee /var/log/techstore-user-data.log) 2>&1
+
+            dnf install -y git nginx
+            curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
+            dnf install -y nodejs
+
+            # Frontend: build com VITE_API_URL vazio = a API fica no mesmo endereco do site
+            git clone --branch ${RepoBranch} --depth 1 ${RepoUrl} /opt/tech-store
+            cd /opt/tech-store
+            npm ci
+            VITE_API_URL="" npm run build
+
+            rm -rf /usr/share/nginx/html/*
+            cp -r dist/* /usr/share/nginx/html/
+
+            # Identificacao da instancia/zona (para demonstrar o balanceamento)
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+
+            cat > /etc/nginx/nginx.conf <<'EOF'
+            user nginx;
+            worker_processes auto;
+            error_log /var/log/nginx/error.log;
+            pid /run/nginx.pid;
+
+            events {
+              worker_connections 1024;
+            }
+
+            http {
+              include /etc/nginx/mime.types;
+              default_type application/octet-stream;
+              access_log /var/log/nginx/access.log;
+              sendfile on;
+              server_tokens off;
+
+              server {
+                listen 80 default_server;
+                server_name _;
+                root /usr/share/nginx/html;
+                index index.html;
+
+                # Verificacao de saude do Load Balancer
+                location = /healthz {
+                  access_log off;
+                  default_type text/plain;
+                  return 200 'ok';
+                }
+
+                # Mostra qual instancia/zona respondeu
+                location = /instancia {
+                  default_type text/plain;
+                  return 200 'INSTANCE_INFO\n';
+                }
+
+                # API (Node.js)
+                location /api/ {
+                  proxy_pass http://API_PRIVATE_IP:3001;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_connect_timeout 5s;
+                  proxy_read_timeout 60s;
+                }
+
+                # Frontend (React)
+                location / {
+                  try_files $uri $uri/ /index.html;
+                }
+              }
+            }
+            EOF
+
+            sed -i "s/API_PRIVATE_IP/${ApiInstance.PrivateIp}/" /etc/nginx/nginx.conf
+            sed -i "s/INSTANCE_INFO/$INSTANCE_ID - $AZ/" /etc/nginx/nginx.conf
+
+            nginx -t
+            systemctl enable --now nginx
+
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - PublicRoute
+      - PublicSubnetARouteAssociation
+      - PublicSubnetBRouteAssociation
+    Properties:
+      MinSize: !Ref WebMinSize
+      MaxSize: !Ref WebMaxSize
+      DesiredCapacity: !Ref WebMinSize
+      VPCZoneIdentifier:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref WebTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      MetricsCollection:
+        - Granularity: 1Minute
+          Metrics:
+            - GroupInServiceInstances
+            - GroupDesiredCapacity
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-web'
+          PropagateAtLaunch: true
+
+  WebScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50
+
+  # ---------------------------------------------------------------------------
+  # Application Load Balancer (nas 2 zonas)
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: PublicRoute
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-alb'
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-tg-web'
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # Monitoramento: CloudWatch (dashboard + alarmes)
+  # ---------------------------------------------------------------------------
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'TechStore-${AWS::StackName}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+              "properties": {
+                "markdown": "# Tech Store - monitoramento\nCamada web em Multi-AZ (Auto Scaling + Load Balancer) e API. Metricas atualizadas a cada 1 a 5 minutos."
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 2, "width": 12, "height": 6,
+              "properties": {
+                "title": "Requisicoes no Load Balancer",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                "metrics": [
+                  [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "Requisicoes" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 2, "width": 12, "height": 6,
+              "properties": {
+                "title": "Respostas HTTP (2xx / 4xx / 5xx)",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                "metrics": [
+                  [ "AWS/ApplicationELB", "HTTPCode_Target_2XX_Count", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "2xx" } ],
+                  [ "AWS/ApplicationELB", "HTTPCode_Target_4XX_Count", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "4xx" } ],
+                  [ "AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "5xx" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 8, "width": 12, "height": 6,
+              "properties": {
+                "title": "Instancias web saudaveis x nao saudaveis",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                "metrics": [
+                  [ "AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${WebTargetGroup.TargetGroupFullName}", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "Saudaveis" } ],
+                  [ "AWS/ApplicationELB", "UnHealthyHostCount", "TargetGroup", "${WebTargetGroup.TargetGroupFullName}", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "Nao saudaveis" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 8, "width": 12, "height": 6,
+              "properties": {
+                "title": "Tempo de resposta (segundos)",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                "metrics": [
+                  [ "AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", { "label": "Media" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 14, "width": 12, "height": 6,
+              "properties": {
+                "title": "CPU - camada web (Auto Scaling) e API (%)",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 300,
+                "metrics": [
+                  [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${WebAutoScalingGroup}", { "label": "Web (media do grupo)" } ],
+                  [ "AWS/EC2", "CPUUtilization", "InstanceId", "${ApiInstance}", { "label": "API" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 14, "width": 12, "height": 6,
+              "properties": {
+                "title": "Instancias web em servico (Auto Scaling)",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Average", "period": 60,
+                "metrics": [
+                  [ "AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${WebAutoScalingGroup}", { "label": "Em servico" } ],
+                  [ "AWS/AutoScaling", "GroupDesiredCapacity", "AutoScalingGroupName", "${WebAutoScalingGroup}", { "label": "Desejado" } ]
+                ]
+              }
+            },
+            {
+              "type": "alarm", "x": 0, "y": 20, "width": 24, "height": 3,
+              "properties": {
+                "title": "Estado dos alarmes",
+                "alarms": [
+                  "${UnhealthyHostsAlarm.Arn}",
+                  "${Target5xxAlarm.Arn}",
+                  "${WebHighCpuAlarm.Arn}",
+                  "${ApiStatusCheckAlarm.Arn}"
+                ]
+              }
+            }
+          ]
+        }
+
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-web-instancia-nao-saudavel'
+      AlarmDescription: Alguma instancia web ficou nao saudavel no Load Balancer.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: TargetGroup
+          Value: !GetAtt WebTargetGroup.TargetGroupFullName
+        - Name: LoadBalancer
+          Value: !GetAtt LoadBalancer.LoadBalancerFullName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  Target5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-erros-5xx'
+      AlarmDescription: Muitos erros 5xx (falha na API ou nas instancias web).
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt LoadBalancer.LoadBalancerFullName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  WebHighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-web-cpu-alta'
+      AlarmDescription: CPU media da camada web acima de 70%.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref WebAutoScalingGroup
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  ApiStatusCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-api-falha-instancia'
+      AlarmDescription: A instancia da API falhou nas verificacoes de status do EC2.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref ApiInstance
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+# =============================================================================
+# SAIDAS
+# =============================================================================
+Outputs:
+  SiteUrl:
+    Description: Endereco da loja (Load Balancer). Leva alguns minutos para responder apos a criacao.
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+  ApiStatusUrl:
+    Description: Verifica a API e o banco pelo Load Balancer.
+    Value: !Sub 'http://${LoadBalancer.DNSName}/api/status'
+  InstanciaUrl:
+    Description: Mostra qual instancia e zona de disponibilidade respondeu (atualize varias vezes).
+    Value: !Sub 'http://${LoadBalancer.DNSName}/instancia'
+  DashboardUrl:
+    Description: Dashboard do CloudWatch.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=TechStore-${AWS::StackName}'
+  ApiInstanceId:
+    Description: Instancia da API (para consultar logs/Session Manager).
+    Value: !Ref ApiInstance
